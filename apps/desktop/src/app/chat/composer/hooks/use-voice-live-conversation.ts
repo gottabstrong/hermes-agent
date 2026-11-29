@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useI18n } from '@/i18n'
 import { sanitizeTextForSpeech } from '@/lib/speech-text'
 import { type LiveHistoryMessage, type LiveTranscriptFragment, VoiceLiveSession } from '@/lib/voice-live'
-import { isVoiceStopCommand } from '@/lib/voice-stop-word'
+import { isVoiceAudioStopCommand, isVoiceEndCommand } from '@/lib/voice-stop-word'
 import { notify, notifyError } from '@/store/notifications'
 
 import { useComposerScope } from '../scope'
@@ -275,9 +275,16 @@ export function useVoiceLiveConversation({
             const utterance = userUtteranceRef.current
             userUtteranceRef.current = ''
 
-            if (sessionRef.current === session && isVoiceStopCommand(utterance)) {
-              void end()
-              latest.current.onStopWord?.()
+            if (sessionRef.current === session) {
+              if (isVoiceAudioStopCommand(utterance)) {
+                // Playback-only stop: never ends hands-free mode in GPT-Live.
+                return
+              }
+
+              if (isVoiceEndCommand(utterance)) {
+                void end()
+                latest.current.onStopWord?.()
+              }
             }
           }, UTTERANCE_SETTLE_MS)
         },
@@ -306,8 +313,13 @@ export function useVoiceLiveConversation({
 
           const { context: voiceContext, prompt } = delegationPrompt(context)
 
-          // A spoken stop command ends the conversation instead of becoming a turn.
-          if (prompt && isVoiceStopCommand(prompt)) {
+          // Only an explicit dismissal ends hands-free mode; a playback-only
+          // stop ("stop"/"never mind") must not become a turn either.
+          if (prompt && isVoiceAudioStopCommand(prompt)) {
+            return
+          }
+
+          if (prompt && isVoiceEndCommand(prompt)) {
             void end()
             latest.current.onStopWord?.()
 

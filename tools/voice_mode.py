@@ -1148,8 +1148,8 @@ def listen_for_speech(
     capture: bool = False,
     on_trigger: Optional[Callable[[], None]] = None,
     pre_roll_ms: int = 1200,
-    endpoint_silence_ms: int = 1250,
-    max_utterance_ms: int = 30_000,
+    endpoint_silence_ms: int = 3000,
+    max_utterance_ms: int = 120_000,
 ):
     """Block until sustained speech is heard on the mic, or *should_stop*.
 
@@ -1411,7 +1411,7 @@ def full_duplex_listen(
     should_stop: Callable[[], bool], is_playing: Optional[Callable[[], bool]] = None,
     on_trigger: Optional[Callable[[str], None]] = None, multiplier: Optional[float] = None,
     sustained_ms: int = 300, calibration_ms: int = 450, grace_ms: int = 500, pre_roll_ms: int = 1200,
-    endpoint_silence_ms: int = 1250, max_utterance_ms: int = 30_000,
+    endpoint_silence_ms: int = 3000, max_utterance_ms: int = 120_000,
 ) -> Optional[str]:
     """Listen across an ENTIRE agent turn; return the captured interruption WAV path.
 
