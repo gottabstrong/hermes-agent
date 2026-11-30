@@ -226,6 +226,123 @@ def _capped(chunks: Iterator[bytes], label: str) -> Iterator[bytes]:
         yield chunk
 
 
+
+# -*- snippet to insert before @register("elevenlabs") -*-
+import json as _json
+import os as _os
+import pathlib as _pathlib
+import urllib.error as _urllib_error
+import urllib.request as _urllib_request
+
+
+@register("omnivoice")
+class OmniVoiceStreamer(StreamingTTSProvider):
+    """Local OmniVoice OpenAI-compatible server -> raw int16 PCM chunks.
+
+    Uses ``stream=true`` with ``response_format=pcm`` so the server's
+    sentence-level overlapped generator emits each sentence as soon as it is
+    synthesized. Matches the profile/quality knobs of the sync command provider
+    (``omnivoice_tts_provider.py``) so both paths sound the same.
+    """
+
+    @staticmethod
+    def available() -> bool:
+        # Provider section is optional; the local endpoint is what matters.
+        return True
+
+    def stream(self, text: str) -> Iterator[bytes]:
+        base_url = str(
+            self.section.get("url")
+            or _os.environ.get("OMNIVOICE_URL", "http://127.0.0.1:8882")
+        ).strip().rstrip("/")
+
+        profile = _os.environ.get("OMNIVOICE_PROFILE_ID", "auto").strip()
+        profile_file = _os.environ.get(
+            "OMNIVOICE_PROFILE_FILE",
+            "/home/rute/.config/omnivoice_stream/.omnivoice_profile_id",
+        )
+        if profile_file:
+            try:
+                selected = _pathlib.Path(profile_file).read_text(encoding="utf-8").strip()
+                if selected:
+                    profile = selected
+            except OSError:
+                pass
+        voice = f"clone:{profile}" if profile.lower() not in {"auto", "default", "none"} else "auto"
+
+        num_step = max(1, min(64, int(self.section.get("num_step", _os.environ.get("OMNIVOICE_NUM_STEP", "20")))))
+        denoise = str(self.section.get("denoise", _os.environ.get("OMNIVOICE_DENOISE", "1"))).lower() not in {"0", "false", "no"}
+        postprocess = str(self.section.get("postprocess_output", _os.environ.get("OMNIVOICE_POSTPROCESS_OUTPUT", "1"))).lower() not in {"0", "false", "no"}
+        position_temperature = float(self.section.get("position_temperature", _os.environ.get("OMNIVOICE_POSITION_TEMPERATURE", "5")))
+        timeout = float(self.section.get("timeout", _os.environ.get("OMNIVOICE_TIMEOUT_S", "180")))
+
+        payload = {
+            "model": self.section.get("model", "omnivoice"),
+            "input": text,
+            "voice": voice,
+            "response_format": "pcm",
+            "stream": True,
+            "num_step": num_step,
+            "denoise": denoise,
+            "postprocess_output": postprocess,
+            "position_temperature": position_temperature,
+        }
+        req = _urllib_request.Request(
+            f"{base_url}/v1/audio/speech",
+            data=_json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        # Use a raw socket instead of urllib/http.client: urlopen buffers the
+        # chunked body and delays the first PCM chunk by seconds on this server.
+        import socket as _socket
+        from urllib.parse import urlparse as _urlparse
+
+        uri = _urlparse(base_url)
+        host = uri.hostname or "127.0.0.1"
+        port = uri.port or 80
+        head = (
+            f"POST {uri.path.rstrip('/')}/v1/audio/speech HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(_json.dumps(payload).encode('utf-8'))}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("utf-8")
+        body_bytes = _json.dumps(payload).encode("utf-8")
+        with _socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.sendall(head + body_bytes)
+            buffered = b""
+            headers_done = False
+            while True:
+                data = sock.recv(8192)
+                if not data:
+                    break
+                buffered += data
+                if not headers_done:
+                    marker = b"\r\n\r\n"
+                    if marker not in buffered:
+                        continue
+                    raw_headers, buffered = buffered.split(marker, 1)
+                    headers_done = True
+                    head_str = raw_headers.decode("latin-1")
+                    if " 200 " not in head_str.split("\r\n", 1)[0]:
+                        raise RuntimeError(f"OmniVoice HTTP error: {head_str[:200]}")
+                    # Parse advertised sample rate before yielding any audio.
+                    rate = None
+                    for line in head_str.split("\r\n")[1:]:
+                        if line.lower().startswith("x-audio-sample-rate:"):
+                            try:
+                                rate = int(line.split(":", 1)[1].strip())
+                            except ValueError:
+                                pass
+                    if rate is not None and rate != self.sample_rate:
+                        logger.info("OmniVoice reports %d Hz PCM (expected %d Hz); honoring it", rate, self.sample_rate)
+                        self.sample_rate = rate
+                if buffered:
+                    yield from _capped(iter([buffered]), "OmniVoice streaming TTS")
+                    buffered = b""
+
+
 @register("elevenlabs")
 class ElevenLabsStreamer(StreamingTTSProvider):
     """ElevenLabs chunked HTTP → pcm_24000 (the original reference path)."""
