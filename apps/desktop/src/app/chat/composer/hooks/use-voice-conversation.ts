@@ -14,11 +14,11 @@ import {
   stopVoicePlayback,
   takeVoicePlaybackInterrupted
 } from '@/lib/voice-playback'
-import { isVoiceStopCommand } from '@/lib/voice-stop-word'
+import { isVoiceAudioStopCommand, isVoiceEndCommand } from '@/lib/voice-stop-word'
 import { isTtsEcho } from '@/lib/voice-tts-echo'
 import { notify, notifyError } from '@/store/notifications'
 import { $voicePlayback } from '@/store/voice-playback'
-import { $autoSpeakReplies, $bargeInEnabled, $bargeInThresholdMultiplier, $voiceSilenceMs } from '@/store/voice-prefs'
+import { $autoSpeakReplies, $bargeInEnabled, $bargeInPlaybackMinTriggerRms, $bargeInSustainedMs, $bargeInThresholdMultiplier, $voiceSilenceMs } from '@/store/voice-prefs'
 
 import { useComposerScope } from '../scope'
 
@@ -117,6 +117,14 @@ export function useVoiceConversation({
   // Reply text that was playing when the barge tripped ('' for a
   // generation-phase trip: nothing audible, so nothing to echo).
   const bargeEchoTextRef = useRef('')
+  // Reply text that just finished playing, kept briefly so a re-opened mic that
+  // captures the speaker tail is recognised as Hermes hearing itself. Such an
+  // echo is never classified as a stop/dismissal and never ends the loop.
+  const echoGuardTextRef = useRef('')
+  const echoGuardUntilRef = useRef(0)
+  // Recoverable mic failures must NOT turn the conversation off: they retry
+  // instead. Only an explicit dismissal owns teardown.
+  const retryStartRef = useRef<(() => void) | null>(null)
   const speechStartSequenceRef = useRef(0)
   const enabledRef = useRef(enabled)
   const mutedRef = useRef(muted)
@@ -238,9 +246,12 @@ export function useVoiceConversation({
         if (meterFailuresRef.current >= METER_FAILURE_LIMIT) {
           meterFailuresRef.current = 0
           notifyError(new Error(voiceCopy.recordingFailed), voiceCopy.microphoneFailed)
-          pendingStartRef.current = false
+          // Recoverable: keep the conversation on and retry the mic. Turning it
+          // off here is what made the loop fall through to a dead mic after one
+          // reply; only an explicit dismissal may tear the conversation down.
+          pendingStartRef.current = true
           setStatus('idle')
-          onFatalError?.()
+          retryStartRef.current?.()
 
           return
         }
@@ -290,11 +301,42 @@ export function useVoiceConversation({
             return
           }
 
-          // A spoken "stop" (or "never mind", "goodbye", …) ends the
-          // conversation instead of being submitted as a turn. Only whole-
-          // utterance stop commands match, so "stop the container" still goes
-          // through as a real request.
-          if (isVoiceStopCommand(transcript)) {
+          // Echo-first: a re-armed mic that captures the tail of the reply that
+          // just finished playing is Hermes hearing itself. Check this BEFORE
+          // the stop-word classifiers so speaker bleed can neither submit a
+          // phantom turn nor be mistaken for a dismissal.
+          const echoText = echoGuardTextRef.current
+
+          if (echoText && Date.now() <= echoGuardUntilRef.current && isTtsEcho(transcript, echoText)) {
+            echoGuardTextRef.current = ''
+
+            if (enabledRef.current && !mutedRef.current) {
+              pendingStartRef.current = true
+            }
+
+            setStatus('idle')
+
+            return
+          }
+
+          // A spoken bare "stop"/"never mind"/"cancel" is a playback-only
+          // request: cut the reply audio but stay in the conversation. Only an
+          // explicit dismissal ends hands-free mode.
+          if (isVoiceAudioStopCommand(transcript)) {
+            stopVoicePlayback()
+            dropSpeechSession()
+
+            if (enabledRef.current && !mutedRef.current) {
+              pendingStartRef.current = true
+            }
+
+            setStatus('idle')
+
+            return
+          }
+
+          if (isVoiceEndCommand(transcript)) {
+            console.error('[voice-debug] dismissal ended hands-free conversation:', transcript)
             dropSpeechSession()
             setStatus('idle')
             onStopWordRef.current?.()
@@ -336,7 +378,6 @@ export function useVoiceConversation({
     [
       consumePendingResponse,
       handle,
-      onFatalError,
       onSubmit,
       onTranscribeAudio,
       voiceCopy.microphoneFailed,
@@ -388,8 +429,11 @@ export function useVoiceConversation({
         idleSilenceMs: 12_000,
         onError: error => {
           notifyError(error, voiceCopy.microphoneFailed)
-          pendingStartRef.current = false
-          onFatalError?.()
+          // Recoverable mic failure: never flip the conversation off — retry
+          // the capture device instead. An explicit dismissal is the only exit.
+          pendingStartRef.current = true
+          setStatus('idle')
+          retryStartRef.current?.()
         },
         onMeterFailure: () => void handleTurn(),
         onSilence: () => void handleTurn()
@@ -420,28 +464,56 @@ export function useVoiceConversation({
       // the middle of a new listen, cutting it short (or, after enough idle
       // re-listens, wedging the loop into a state it doesn't re-arm from).
       clearTurnTimeout()
-      turnTimeoutRef.current = window.setTimeout(() => void handleTurn(), 60_000)
+      // Raised 60s -> 300s: a long dictation must never auto-submit mid-sentence.
+      turnTimeoutRef.current = window.setTimeout(() => void handleTurn(), 300_000)
     } catch (error) {
       if (!current() || (error instanceof DOMException && error.name === 'AbortError')) {
         return
       }
 
       notifyError(error, voiceCopy.couldNotStartSession)
-      pendingStartRef.current = false
+      // Recoverable start failure: keep hands-free mode on and retry the mic
+      // after a short delay. Only an explicit dismissal ends the conversation.
+      pendingStartRef.current = true
       setStatus('idle')
-      onFatalError?.()
+      retryStartRef.current?.()
     }
-  }, [handle, handleTurn, onFatalError, voiceCopy.couldNotStartSession, voiceCopy.microphoneFailed])
+  }, [handle, handleTurn, voiceCopy.couldNotStartSession, voiceCopy.microphoneFailed])
+
+  const retryStartSoon = useCallback(
+    (delayMs = 1_500) => {
+      window.setTimeout(() => {
+        if (enabledRef.current && !mutedRef.current && !busyRef.current && statusRef.current === 'idle') {
+          pendingStartRef.current = true
+
+          void startListening()
+        }
+      }, delayMs)
+    },
+    [startListening]
+  )
+
+  retryStartRef.current = retryStartSoon
 
   const settleAfterSpeech = useCallback(
-    (barged: boolean, stoppedDuringSetup = false) => {
-      const stoppedExternally =
-        stoppedDuringSetup ||
-        (speechStartSequenceRef.current > 0 && $voicePlayback.get().sequence > speechStartSequenceRef.current)
+    (_barged: boolean, _stoppedDuringSetup = false) => {
 
-      if (barged || stoppedExternally || !awaitingSpokenResponseRef.current) {
-        awaitingSpokenResponseRef.current = false
-        consumePendingResponse()
+      // Mark the reply spoken on EVERY playback outcome. Leaving the pending
+      // reply unconsumed after normal completion lets the turn-drive effect see
+      // it again once status returns to idle and replay the whole turn from the
+      // beginning ("reads the response twice"). Barged/stopped replies are stale
+      // too, so consume them the same way.
+      awaitingSpokenResponseRef.current = false
+      // Snapshot the reply before consuming it: a mic re-open within the next
+      // few seconds may capture the speaker tail, and this is the reference
+      // text the echo guard compares against.
+      const echoText = pendingResponse()?.text ?? ''
+
+      consumePendingResponse()
+
+      if (echoText) {
+        echoGuardTextRef.current = echoText
+        echoGuardUntilRef.current = Date.now() + 4_000
       }
 
       if (bargeCapturePendingRef.current) {
@@ -470,7 +542,7 @@ export function useVoiceConversation({
 
       setStatus('idle')
     },
-    [consumePendingResponse]
+    [consumePendingResponse, pendingResponse]
   )
 
   /**
@@ -529,25 +601,51 @@ export function useVoiceConversation({
           return
         }
 
-        // A spoken stop command while barging means "stop everything" — the
-        // turn/playback was already cut at trip time; now end the conversation
-        // instead of submitting "stop" as a new prompt.
-        if (isVoiceStopCommand(transcript)) {
-          dropSpeechSession()
-          setStatus('idle')
-          onStopWordRef.current?.()
+        // Echo-first (tools/voice_mode_transcript.is_tts_echo): over speakers the
+        // reply bleeds into the mic and trips the playback-phase trigger. A
+        // transcript matching what was being spoken is Hermes hearing itself:
+        // treat it as silence (no submit) and never let it end the loop. Checked
+        // before the stop words so an echo can neither be classified as a
+        // dismissal nor cut the reply that is still playing.
+        const echoGuardText = echoGuardTextRef.current
+
+        if (echoGuardText && Date.now() <= echoGuardUntilRef.current && isTtsEcho(transcript, echoGuardText)) {
+          echoGuardTextRef.current = ''
+          takeVoicePlaybackInterrupted()
+          resumeListening()
 
           return
         }
 
-        // Fail-closed echo guard (tools/voice_mode_transcript.is_tts_echo):
-        // over speakers the reply bleeds into the mic and trips the playback-
-        // phase trigger. A transcript matching what was being spoken is
-        // Hermes hearing itself — treat it as silence: no submit, and clear
-        // the interruption latch so a later real turn isn't annotated.
         if (echoSource && isTtsEcho(transcript, echoSource)) {
           takeVoicePlaybackInterrupted()
           resumeListening()
+
+          return
+        }
+
+        // A spoken bare "stop"/"never mind"/"cancel" cuts the reply's audio and
+        // keeps the mic listening for the next turn. An explicit dismissal ends
+        // hands-free conversation mode instead of submitting a stop word.
+        if (isVoiceAudioStopCommand(transcript)) {
+          dropSpeechSession()
+
+          if (enabledRef.current && !mutedRef.current) {
+            pendingStartRef.current = true
+          }
+
+          setStatus('idle')
+
+          return
+        }
+
+        if (isVoiceEndCommand(transcript)) {
+          // Dismissal-only exit: log the exact utterance so a single-reply
+          // disconnect can never be guessed at again.
+          console.error('[voice-debug] dismissal ended hands-free conversation:', transcript)
+          dropSpeechSession()
+          setStatus('idle')
+          onStopWordRef.current?.()
 
           return
         }
@@ -623,6 +721,9 @@ export function useVoiceConversation({
     stopBargeMonitorRef.current = monitorSpeechDuringPlayback({
       isPlaying: () => $voicePlayback.get().status === 'speaking',
       thresholdMultiplier: $bargeInThresholdMultiplier.get(),
+      playbackMinTriggerRms: $bargeInPlaybackMinTriggerRms.get(),
+      sustainedMs: $bargeInSustainedMs.get(),
+      captureSilenceMs: Math.min($voiceSilenceMs.get(), 1500),
       onSpeech: duringPlayback => {
         // Capture-time provenance survives a sentence gap before queued audio
         // is delivered; snapshot the reply before playback is cut or consumed.
@@ -1102,7 +1203,7 @@ export function useVoiceConversation({
     if (pendingStartRef.current) {
       void startListening()
     }
-  }, [busy, enabled, muted, ensureBargeMonitor, openLiveSpeech, pendingResponse, startListening, status])
+  }, [busy, consumePendingResponse, enabled, muted, ensureBargeMonitor, openLiveSpeech, pendingResponse, startListening, status])
 
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {

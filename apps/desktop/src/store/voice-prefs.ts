@@ -126,11 +126,28 @@ export function applyBargeInEnabledFromConfig(config: ConfigPayload) {
 // built-in trigger levels (same as the backend's `float(v or 0)` → default).
 export const $bargeInThresholdMultiplier = atom<number | null>(null)
 
+// `voice.barge_in_playback_min_trigger_rms` — the CLI/TUI playback clamp in
+// int16 RMS units. The desktop previously ignored it and used its own 0.14
+// stock level; wire it through so a configured value actually tunes the
+// playback-phase trigger (1500 → ≈0.14, 4000 → ≈0.37). `null` = unset, keep the
+// stock level.
+export const $bargeInPlaybackMinTriggerRms = atom<number | null>(null)
+
+// `voice.barge_in_sustained_ms` — how long the mic must stay above the trigger
+// before the monitor counts it as real speech. The desktop previously hardcoded
+// 180 ms and ignored the configured value, so a loud echo/breath spike tripped
+// barge-in right after playback started. `null` = keep the stock 180 ms.
+export const $bargeInSustainedMs = atom<number | null>(null)
+
 /** Seed the barge-in sensitivity from a loaded config payload. */
 export function applyBargeInThresholdFromConfig(config: ConfigPayload) {
   const value = Number(voiceValue(config, 'barge_in_threshold_multiplier'))
+  const playbackMin = Number(voiceValue(config, 'barge_in_playback_min_trigger_rms'))
+  const sustained = Number(voiceValue(config, 'barge_in_sustained_ms'))
 
   $bargeInThresholdMultiplier.set(Number.isFinite(value) && value > 0 ? value : null)
+  $bargeInPlaybackMinTriggerRms.set(Number.isFinite(playbackMin) && playbackMin > 0 ? playbackMin : null)
+  $bargeInSustainedMs.set(Number.isFinite(sustained) && sustained > 0 ? sustained : null)
 }
 
 // `voice.silence_duration` (seconds) — how long the user must stay quiet
@@ -146,7 +163,7 @@ export function applyBargeInThresholdFromConfig(config: ConfigPayload) {
 // actually changed (≠ the /api/config/defaults payload) overrides the
 // desktop's tuned default — reading it unconditionally would triple the hold
 // for everyone who never touched the key.
-const DESKTOP_SILENCE_MS_DEFAULT = 1_250
+const DESKTOP_SILENCE_MS_DEFAULT = 3_000
 const BACKEND_SILENCE_SECONDS_DEFAULT = 3.0
 
 export const $voiceSilenceMs = atom<number>(DESKTOP_SILENCE_MS_DEFAULT)
