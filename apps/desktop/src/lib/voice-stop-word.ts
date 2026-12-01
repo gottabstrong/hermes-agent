@@ -128,6 +128,197 @@ export function isVoiceStopCommand(
   return false
 }
 
+// ── Split spoken stop into two classes ──────────────────────────────────────
+//
+// A spoken "stop" is most often a playback-only request: the user wants the
+// current reply to quit talking NOW, but they are still in the hands-free
+// conversation and expect to speak next. Ending the whole loop on that bare
+// "stop" is the bug this split fixes.
+//
+//   • Audio-stop  — cut the reply's audio, keep the mic live ("stop", "never
+//                   mind", "please stop", "cancel", …). These never end the
+//                   conversation; they only interrupt playback.
+//   • End-command — end hands-free conversation mode ("you are dismissed",
+//                   "stop conversation", "end the conversation", …). These run
+//                   the existing onStopWord teardown.
+//
+// Audio-stop wins when an utterance matches both lists (bare "stop" stays an
+// audio cut, not a conversation end). Explicit dismissal words can only ever
+// come from the end list — a config `voice.stop_phrases: [stop]` or a custom
+// "stop"-style phrase is treated as audio-stop unless it reads as a dismissal.
+//
+// Only WHOLE utterances match, the same conservative rule the original matcher
+// uses: "stop the docker container" is never swallowed, and neither is "you are
+// dismissed but first run the build".
+
+// Audio-only stop phrases (English). These cut playback without ending the
+// conversation, so a bare "stop" from a user who may want to resume the reply
+// keeps the mic open. Kept fixed (not config-driven) so a custom stop_phrases
+// cannot accidentally make audio-stop disappear.
+//
+// The legacy playback-only defaults ("goodbye", "bye", "that is all") stay here
+// too: saying one cuts the reply audio but never ends hands-free mode. Only an
+// explicit dismissal ends the loop.
+const AUDIO_STOP_PHRASES: readonly string[] = [
+  'stop',
+  'stop listening',
+  'stop it',
+  'stop please',
+  'please stop',
+  'stop stop',
+  'never mind',
+  'nevermind',
+  'cancel',
+  'goodbye',
+  'good bye',
+  'bye',
+  'that is all',
+  "that's all",
+  'enough',
+  'silence',
+  'shut up',
+  'halte mal',
+  'parar'
+]
+
+// Explicit conversation-end commands. ONLY an explicit dismissal ends hands-free
+// mode: the user must say "you are dismissed" (optionally addressed to Hermes or
+// with a trailing courtesy word). Every other spoken phrase — "stop", "bye",
+// "we're done", "end the conversation", "quit conversation" — is playback-only
+// and never tears the loop down. The list is anchored, whole-utterance, and
+// deliberately narrow so ambient noise, STT hallucination, or a reply echo can
+// never accidentally be classified as a dismissal.
+const DISMISSAL_CORES: readonly string[] = ['you are dismissed', 'you re dismissed']
+
+
+// Tokens a dismissal utterance may carry after the core phrase, so
+// "you are dismissed, hermes" / "you're dismissed please" still count.
+const DISMISSAL_ALLOWED_TOKENS = new Set([
+  'hermes',
+  'please',
+  'thank',
+  'you',
+  'thanks',
+  'now',
+  'ok',
+  'okay',
+  'that',
+  'is',
+  'all'
+])
+
+/** True when a normalized candidate is exactly a dismissal phrase plus an
+ *  optional address / courtesy suffix. */
+function isDismissalPhrase(candidate: string): boolean {
+  for (const core of DISMISSAL_CORES) {
+    if (candidate === core) {
+      return true
+    }
+
+    if (!candidate.startsWith(`${core} `)) {
+      continue
+    }
+
+    const rest = candidate.slice(core.length).trim()
+
+    if (!rest) {
+      return true
+    }
+
+    let allowed = true
+
+    for (const token of rest.split(' ')) {
+      if (!DISMISSAL_ALLOWED_TOKENS.has(token)) {
+        allowed = false
+
+        break
+      }
+    }
+
+    if (allowed) {
+      return true
+    }
+  }
+
+  return false
+}
+
+const DEFAULT_AUDIO_STOP = AUDIO_STOP_PHRASES.map(normalize)
+
+function matchesAny(candidates: readonly string[], phrases: readonly string[]): boolean {
+  return candidates.some(candidate => phrases.includes(candidate))
+}
+
+function candidatesFor(transcript: string): readonly string[] | null {
+  if (!transcript) {
+    return null
+  }
+
+  const normalized = normalize(transcript)
+
+  if (!normalized) {
+    return null
+  }
+
+  // Match with the address prefix stripped and also as-is.
+  return Array.from(new Set([normalized, stripAddress(normalized)]))
+}
+
+/**
+ * True when the utterance is a playback-only stop: it should cut the reply's
+ * audio but leave hands-free conversation running. Never ends the loop.
+ *
+ * Fixed English list, irrespective of `voice.stop_phrases`, so custom config
+ * cannot silently lose audio-stop. Whole-utterance match only.
+ */
+export function isVoiceAudioStopCommand(transcript: string): boolean {
+  const candidates = candidatesFor(transcript)
+
+  if (!candidates) {
+    return false
+  }
+
+  return matchesAny(candidates, DEFAULT_AUDIO_STOP)
+}
+
+/**
+ * True when the utterance is an explicit dismissal that ends the hands-free
+ * conversation. Built-in explicit dismissals plus any configured
+ * `voice.stop_phrases` entries that read as dismissals (e.g. the user's
+ * "you are dismissed"). Bare audio-stop phrases ("stop", "never mind", …) are
+ * excluded from the end list on purpose — audio-stop owns those.
+ *
+ * A custom config replaces the built-in English dismissal list with its own
+ * phrases, mirroring `isVoiceStopCommand`; "stop"/"bye"/"cancel" entries in
+ * config are still treated as audio-stop, not conversation-ends.
+ */
+export function isVoiceEndCommand(
+  transcript: string,
+  config: VoiceStopPhraseConfig = $voiceStopPhraseConfig.get()
+): boolean {
+  const candidates = candidatesFor(transcript)
+
+  if (!candidates) {
+    return false
+  }
+
+  // The only spoken dismissal that ends hands-free mode: "you are dismissed"
+  // (plus address / courtesy suffixes). Everything else is playback-only.
+  if (candidates.some(isDismissalPhrase)) {
+    return true
+  }
+
+  // A custom config may add explicit dismissal phrases, but only ones that
+  // normalize to the dismissal rule; audio-stop phrases never end the loop.
+  if (config.mode !== 'custom' || config.phrases.length === 0) {
+    return false
+  }
+
+  const configured = config.phrases.map(normalize).filter(isDismissalPhrase)
+
+  return candidates.some(candidate => configured.includes(candidate))
+}
+
 /**
  * Typed-stop interception decision for the composer: a bare stop command
  * typed while the voice conversation is live ends the conversation instead of
@@ -136,5 +327,5 @@ export function isVoiceStopCommand(
  * through unchanged.
  */
 export function interceptsTypedVoiceStop(conversationActive: boolean, text: string, attachmentCount = 0): boolean {
-  return conversationActive && attachmentCount === 0 && isVoiceStopCommand(text)
+  return conversationActive && attachmentCount === 0 && isVoiceEndCommand(text)
 }

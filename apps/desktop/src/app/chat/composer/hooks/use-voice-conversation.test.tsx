@@ -262,7 +262,7 @@ describe('useVoiceConversation full-duplex barge-in', () => {
     expect(stopVoicePlayback).toHaveBeenCalled()
   })
 
-  it('a spoken stop command in the barge capture ends the conversation instead of submitting', async () => {
+  it('a spoken bare "stop" in the barge capture cuts audio but keeps the conversation alive', async () => {
     const { hook, onStopWord, onSubmit } = renderConversation({ transcript: 'stop' })
 
     await act(async () => {
@@ -282,10 +282,39 @@ describe('useVoiceConversation full-duplex barge-in', () => {
       monitor?.onUtterance?.(new Blob(['s'], { type: 'audio/webm' }))
     })
 
-    await waitFor(() => expect(onStopWord).toHaveBeenCalledTimes(1))
+    // A bare playback-only "stop" cuts the reply audio but never ends hands-free
+    // conversation mode — the mic must re-arm for the next turn.
+    expect(onStopWord).not.toHaveBeenCalled()
+    expect(stopVoicePlayback).toHaveBeenCalled()
     // Only the kickoff turn was submitted — the "stop" capture never was.
     expect(onSubmit).toHaveBeenCalledTimes(1)
     expect(onSubmit).not.toHaveBeenCalledWith('stop')
+  })
+
+  it('a spoken explicit dismissal ("you are dismissed") ends the conversation instead of submitting', async () => {
+    const { hook, onStopWord, onSubmit } = renderConversation({ transcript: 'you are dismissed' })
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    await enterThinking(hook)
+    await waitFor(() => expect(monitorCalls.length).toBeGreaterThan(0))
+
+    const monitor = monitorCalls.at(-1)
+
+    act(() => {
+      monitor?.onSpeech(false)
+    })
+    hook.rerender({ busy: false })
+
+    await act(async () => {
+      monitor?.onUtterance?.(new Blob(['s'], { type: 'audio/webm' }))
+    })
+
+    await waitFor(() => expect(onStopWord).toHaveBeenCalledTimes(1))
+    // Only the kickoff turn was submitted — the dismissal never was.
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+    expect(onSubmit).not.toHaveBeenCalledWith('you are dismissed')
   })
 
   it('re-arms a single monitor per turn (idempotent ensure)', async () => {

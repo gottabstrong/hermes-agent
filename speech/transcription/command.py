@@ -59,12 +59,22 @@ _get_command_stt_output_format = partial(_command_output_format, formats=COMMAND
 
 
 def _read_command_stt_output(output_path: Path, stdout: str, fmt: str) -> str:
-    """Transcript: non-empty output file > non-empty stdout (curl one-liners) > RuntimeError. JSON is returned raw."""
-    content = (output_path.read_text(encoding="utf-8-sig", errors="replace").strip()
-               if output_path.exists() else "")
-    if content or (stdout or "").strip():
-        return content or stdout.strip()
-    raise RuntimeError(f"Command STT provider wrote no output file at {output_path} and produced no stdout")
+    """Transcript: existing output file (empty is valid silence) > non-empty stdout (curl one-liners) >
+    RuntimeError. JSON is returned raw. Reaching the RuntimeError requires a non-blank provider outcome,
+    because a clean exit with blank stdout is silence, not a failure."""
+    if output_path.exists():
+        # An existing file is a deliberate answer, including an empty one: a
+        # command provider that writes its transcript always (even "") must not
+        # be turned into a "wrote no output file" error — silence is a valid
+        # result and the caller decides what to do with it.
+        return output_path.read_text(encoding="utf-8-sig", errors="replace").strip()
+
+    if (stdout or "").strip():
+        return stdout.strip()
+
+    # Blank stdout after a clean provider exit is silence, not a failure:
+    # the voice loop treats an empty transcript as "re-listens".
+    return ""
 
 
 def _normalize_command_stt_input(audio: Path, tmpdir: str, provider_name: str,

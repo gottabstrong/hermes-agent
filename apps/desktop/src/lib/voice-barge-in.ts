@@ -28,8 +28,10 @@ import { startVoiceLevelMeter } from '@/lib/voice-level-meter'
 import { $voiceSilenceMs } from '@/store/voice-prefs'
 
 const CALIBRATION_MS = 400
-const SUSTAINED_MS = 300
-const SUSTAINED_MAJORITY = 0.8
+const SUSTAINED_MS = 180
+const SUSTAINED_MIN_MS = 100
+const SUSTAINED_MAX_MS = 2_000
+const SUSTAINED_MAJORITY = 0.6
 const MIN_TRIGGER_LEVEL = 0.075 // matches the voice loop's silenceLevel
 const FLOOR_MULTIPLIER = 3.5
 // Playback clamps, scaled from the Python constants (int16 RMS 1500 / 4000
@@ -39,7 +41,7 @@ const TRIGGER_CEILING_LEVEL = 0.37
 // Backend default for voice.barge_in_threshold_multiplier
 // (speech/voice/mode.DEFAULT_BARGE_MULTIPLIER); the levels above are tuned for it.
 export const DEFAULT_BARGE_IN_THRESHOLD_MULTIPLIER = 3
-const PLAYBACK_GRACE_MS = 500
+const PLAYBACK_GRACE_MS = 600
 const PLAYBACK_GAP_FOR_GRACE_MS = 1_000
 const FLOOR_SAMPLE_CAP = 200 // ~3s of quiet-phase levels at rAF cadence
 const PRE_ROLL_RESTART_MS = 5_000 // cap pre-roll: restart the recorder while quiet
@@ -47,7 +49,8 @@ const PRE_ROLL_RESTART_MS = 5_000 // cap pre-roll: restart the recorder while qu
 // seeded from `voice.silence_duration`) so barge-in capture ends on the same
 // silence window the loop uses; read live per frame so a config refresh
 // mid-turn keeps the two matched.
-const UTTERANCE_MAX_MS = 30_000
+// Raised 30s -> 120s so an over-talk interruption is never submitted mid-sentence.
+const UTTERANCE_MAX_MS = 120_000
 
 export interface BargeMonitorCallbacks {
   /** Cut playback / interrupt now; the flag describes capture, not delivery time. */
@@ -69,6 +72,24 @@ export interface BargeMonitorCallbacks {
    * null, or non-positive keeps the stock trigger levels.
    */
   thresholdMultiplier?: number | null
+  /**
+   * `voice.barge_in_playback_min_trigger_rms` — backend playback clamp in int16
+   * RMS units (1500 ≈ level 0.14, 4000 ≈ 0.37 under the /42 byte-domain
+   * normalization). Honored only during playback; omitted keeps the stock level.
+   * A LOWER value is more sensitive: it needs less loudness to trip.
+   */
+  playbackMinTriggerRms?: number | null
+  /**
+   * `voice.barge_in_sustained_ms` — how long the mic must stay above the trigger
+   * before it counts as speech. Omitted/null keeps the stock 180 ms.
+   */
+  sustainedMs?: number | null
+  /**
+   * Endpoint silence for a barged utterance (ms). Kept shorter than the voice
+   * loop's dictation window so the mic re-arms fast after an interruption;
+   * omitted/null keeps `voice.silence_duration`.
+   */
+  captureSilenceMs?: number | null
 }
 
 export interface BargeTriggerLevels {
@@ -79,18 +100,49 @@ export interface BargeTriggerLevels {
 }
 
 /** Trigger levels for a configured `voice.barge_in_threshold_multiplier`,
- *  scaled from the stock levels by its ratio to the backend default. */
-export function bargeInTriggerLevels(thresholdMultiplier?: number | null): BargeTriggerLevels {
+ *  scaled from the stock levels by its ratio to the backend default.
+ *
+ *  `playbackMinTriggerRms` (voice.barge_in_playback_min_trigger_rms) wins over
+ *  the scaled stock clamp when set: it is converted from int16 RMS units to
+ *  this module's byte-domain level (int16RMS / 10794 ≈ 1500 → 0.139, 4000 →
+ *  0.370) and clamped to the ceiling. A lower configured RMS makes playback
+ *  barge-in more sensitive; higher makes it less. */
+export function bargeInTriggerLevels(
+  thresholdMultiplier?: number | null,
+  playbackMinTriggerRms?: number | null
+): BargeTriggerLevels {
   const scale =
     typeof thresholdMultiplier === 'number' && Number.isFinite(thresholdMultiplier) && thresholdMultiplier > 0
       ? thresholdMultiplier / DEFAULT_BARGE_IN_THRESHOLD_MULTIPLIER
       : 1
 
-  return { floorMultiplier: FLOOR_MULTIPLIER * scale, playbackMinTrigger: PLAYBACK_MIN_TRIGGER_LEVEL * scale }
+  const stockPlaybackMin = PLAYBACK_MIN_TRIGGER_LEVEL * scale
+
+  // int16 RMS → byte-domain level: level = byteRMS / 42, byteRMS ≈ int16RMS / 257.
+  const configured =
+    typeof playbackMinTriggerRms === 'number' && Number.isFinite(playbackMinTriggerRms) && playbackMinTriggerRms > 0
+      ? Math.max(MIN_TRIGGER_LEVEL, Math.min(TRIGGER_CEILING_LEVEL, playbackMinTriggerRms / 10_794))
+      : null
+
+  return {
+    floorMultiplier: FLOOR_MULTIPLIER * scale,
+    playbackMinTrigger: configured ?? stockPlaybackMin
+  }
 }
 
 export function monitorSpeechDuringPlayback(callbacks: BargeMonitorCallbacks): () => void {
-  const { floorMultiplier, playbackMinTrigger } = bargeInTriggerLevels(callbacks.thresholdMultiplier)
+  const { floorMultiplier, playbackMinTrigger } = bargeInTriggerLevels(
+    callbacks.thresholdMultiplier,
+    callbacks.playbackMinTriggerRms
+  )
+  const sustainedMs =
+    typeof callbacks.sustainedMs === 'number' && Number.isFinite(callbacks.sustainedMs) && callbacks.sustainedMs > 0
+      ? Math.max(SUSTAINED_MIN_MS, Math.min(SUSTAINED_MAX_MS, callbacks.sustainedMs))
+      : SUSTAINED_MS
+  const captureSilenceMs =
+    typeof callbacks.captureSilenceMs === 'number' && Number.isFinite(callbacks.captureSilenceMs) && callbacks.captureSilenceMs > 0
+      ? callbacks.captureSilenceMs
+      : $voiceSilenceMs.get()
   let disposed = false
   let stream: MediaStream | null = null
   let context: AudioContext | null = null
@@ -331,7 +383,7 @@ export function monitorSpeechDuringPlayback(callbacks: BargeMonitorCallbacks): (
 
         if (
           isCurrent &&
-          ((quietSince !== null && now - quietSince >= $voiceSilenceMs.get()) || now - trippedAt >= UTTERANCE_MAX_MS)
+          ((quietSince !== null && now - quietSince >= captureSilenceMs) || now - trippedAt >= UTTERANCE_MAX_MS)
         ) {
           finishCapture()
         }
@@ -353,7 +405,7 @@ export function monitorSpeechDuringPlayback(callbacks: BargeMonitorCallbacks): (
         const above = floorLocked && level >= trigger && now >= graceUntil
         recentAbove.push({ above, at: now })
 
-        while (recentAbove.length && now - recentAbove[0].at > SUSTAINED_MS) {
+        while (recentAbove.length && now - recentAbove[0].at > sustainedMs) {
           recentAbove.shift()
         }
 
@@ -362,7 +414,7 @@ export function monitorSpeechDuringPlayback(callbacks: BargeMonitorCallbacks): (
 
         if (
           above &&
-          spanMs >= SUSTAINED_MS * SUSTAINED_MAJORITY &&
+          spanMs >= sustainedMs * SUSTAINED_MAJORITY &&
           aboveCount >= recentAbove.length * SUSTAINED_MAJORITY
         ) {
           tripped = true

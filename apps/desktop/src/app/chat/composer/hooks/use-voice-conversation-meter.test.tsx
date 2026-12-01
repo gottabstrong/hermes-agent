@@ -101,7 +101,7 @@ describe('useVoiceConversation with a failed level meter', () => {
     await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('what time is it'))
   })
 
-  it('re-arms on a too-short dead-meter take, then stops with an error when the meter dies again', async () => {
+  it('re-arms on a too-short dead-meter take, then retries instead of ending the conversation when the meter dies again', async () => {
     const { hook, onFatalError, onTranscribeAudio } = renderConversation()
 
     await act(async () => {
@@ -126,8 +126,9 @@ describe('useVoiceConversation with a failed level meter', () => {
       lastStartOptions().onMeterFailure?.()
     })
 
-    await waitFor(() => expect(onFatalError).toHaveBeenCalledOnce())
+    // A recoverable mic failure never ends the conversation: it retries.
+    await waitFor(() => expect(mocks.handle.start).toHaveBeenCalledTimes(3))
+    expect(onFatalError).not.toHaveBeenCalled()
     expect(notifyError).toHaveBeenCalledWith(expect.objectContaining({ message: 'recording failed' }), 'mic failed')
-    expect(mocks.handle.start).toHaveBeenCalledTimes(2)
   })
 })
