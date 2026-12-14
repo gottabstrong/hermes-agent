@@ -28,6 +28,9 @@ STT_WIRE_XAI = "xai-stt"
 STT_WIRE_ELEVENLABS = "elevenlabs-stt"
 TTS_WIRE_OPENAI = "openai-speech"
 TTS_WIRE_ELEVENLABS = "elevenlabs-tts"
+# TTS providers that run entirely on the gateway host (no per-character cloud cost).
+# Mirrors speech.synthesis.local and hermes_cli.setup_tts._TTS_LOCAL_PROVIDERS.
+_TTS_LOCAL_PROVIDERS = frozenset({"piper", "neutts", "kittentts"})
 
 
 def _client_direct_enabled() -> bool:
@@ -248,6 +251,11 @@ def _resolve_tts_client_config() -> dict[str, Any]:
                        voice=di.get("voice") or "af_bella", speed=None, min_len=min_len)
     # edge / minimax / xai / mistral / gemini / neutts / kittentts / piper: server-host-only
     # engines or wire shapes the desktop doesn't speak yet; the relay path serves them.
+    # Local engines (piper/neutts/kittentts) and cloud engines without a client wire both relay.
+    # Local engines carry "local": true so the desktop can skip the spoken-reply length cap
+    # (issue #169352): a cloud TTS bills per character, a local one costs nothing to speak in full.
+    if provider in _TTS_LOCAL_PROVIDERS:
+        return {**_relay(f"provider {provider!r} has no client wire"), "local": True, "provider": provider}
     return _relay(f"provider {provider!r} has no client wire")
 
 
