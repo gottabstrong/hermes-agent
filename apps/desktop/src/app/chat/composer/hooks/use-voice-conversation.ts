@@ -9,6 +9,7 @@ import { startThinkingSound, stopThinkingSound } from '@/lib/thinking-sound'
 import { cachedVoiceAck, warmVoiceAcks } from '@/lib/voice-ack-cache'
 import { audibleSpeechBetween } from '@/lib/voice-audible-speech'
 import { monitorSpeechDuringPlayback } from '@/lib/voice-barge-in'
+import { fetchVoiceClientConfigFor } from '@/lib/voice-client-direct'
 import {
   markVoicePlaybackInterrupted,
   playSpeechText,
@@ -220,8 +221,22 @@ export function useVoiceConversation({
   const { t } = useI18n()
   const voiceCopy = t.notifications.voice
   const { handle, levelStore } = useMicRecorder(voiceCopy)
+  // Fetch TTS config to detect local engines (piper/neutts/kittentts): when local,
+  // skip the 60-word spoken-reply cap (#169352) so the whole reply is read aloud.
+  const [ttsIsLocal, setTtsIsLocal] = useState(false)
+  useEffect(() => {
+    const owner = resolveOwnerNow()
+    if (!owner) { return }
+    fetchVoiceClientConfigFor(owner)
+      .then(config => {
+        if (config?.tts?.mode === 'relay' && config.tts.local) {
+          setTtsIsLocal(true)
+        }
+      })
+      .catch(() => undefined)
+  }, [])
   // What is spoken of the reply, and the answer an aside's follow-up may say again (useSpokenReply).
-  const spokenSources = { activeToolLabel, asideRows, busy, pendingReply, voiceCopy }
+  const spokenSources = { activeToolLabel, asideRows, busy, pendingReply, voiceCopy, ttsIsLocal }
   const { held, holdForAside, pendingResponse } = useSpokenReply(spokenSources)
   // One shared mic + live-STT plumbing for the hook's lifetime; each
   // conversation opens the mic on its first listen and releases it at End.

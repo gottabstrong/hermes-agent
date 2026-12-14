@@ -54,6 +54,10 @@ export interface DirectTtsConfig {
 }
 
 interface RelayConfig {
+  // When true, the TTS provider runs entirely on the gateway host (no cloud cost).
+  local?: boolean
+  // The resolved provider name (e.g. 'piper', 'edge').
+  provider?: string
   mode: 'relay'
   reason?: string
 }

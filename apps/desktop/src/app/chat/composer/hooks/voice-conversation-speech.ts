@@ -77,6 +77,9 @@ interface SpokenReplySources {
   busy: boolean
   pendingReply: () => PendingVoiceResponse | null
   voiceCopy: { fullAnswerInChat: string }
+  /** When true, the TTS engine is fully local (piper/neutts/kittentts): skip the
+   *  spoken-reply length cap (#169352) so the whole reply is read aloud. */
+  ttsIsLocal?: boolean
 }
 
 /** A reply held for an aside's follow-up turn, by turn identity: how many spoken-aside rows the
@@ -99,7 +102,7 @@ interface AsideHold {
  * follow-up's reply alone be heard), a tool runs (the turn went on and the aside joins it), or
  * ASIDE_FOLLOW_UP_WAIT_MS after the turn ended.
  */
-export function useSpokenReply({ activeToolLabel, asideRows, busy, pendingReply, voiceCopy }: SpokenReplySources) {
+export function useSpokenReply({ activeToolLabel, asideRows, busy, pendingReply, voiceCopy, ttsIsLocal }: SpokenReplySources) {
   const [hold, setHold] = useState<AsideHold | null>(null)
   const fullAnswerInChat = voiceCopy.fullAnswerInChat
   const toolRunning = useCallback(() => Boolean(activeToolLabel?.()), [activeToolLabel])
@@ -139,6 +142,13 @@ export function useSpokenReply({ activeToolLabel, asideRows, busy, pendingReply,
 
   const pendingResponse = useCallback((): null | PendingVoiceResponse => {
     const reply = held() ? null : pendingReply()
+
+    // A local TTS engine (piper/neutts/kittentts) costs nothing per character:
+    // speak the whole reply, skip the 60-word cap (#169352).
+    if (ttsIsLocal) {
+      return reply
+    }
+
     const capped = reply && capSpokenReply(reply.text, { streaming: reply.pending })
 
     if (!reply || !capped?.cut) {
@@ -149,7 +159,7 @@ export function useSpokenReply({ activeToolLabel, asideRows, busy, pendingReply,
       ...reply,
       text: reply.pending ? capped.text : `${capped.text}\n\n${cutReplyClosing(capped, fullAnswerInChat)}`
     }
-  }, [fullAnswerInChat, held, pendingReply])
+  }, [fullAnswerInChat, held, pendingReply, ttsIsLocal])
 
   const holdForAside = useCallback(() => {
     if (!toolRunning()) {
